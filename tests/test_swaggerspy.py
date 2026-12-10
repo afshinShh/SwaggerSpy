@@ -178,6 +178,26 @@ class TestCoreFunctions(unittest.TestCase):
                 [],
             )
 
+    def test_make_request_uses_zero_based_page_encoding_and_status_check(self):
+        mock_session = MagicMock()
+        mock_response = MagicMock()
+        mock_response.json.return_value = {"totalCount": 1, "apis": []}
+        mock_session.get.return_value = mock_response
+
+        result = self.module.make_request(
+            self.module.SWAGGERHUB_API_URL,
+            "my org/api",
+            1,
+            session=mock_session,
+        )
+
+        self.assertEqual(result, {"totalCount": 1, "apis": []})
+        called_url = mock_session.get.call_args.args[0]
+        self.assertIn("https://api.swaggerhub.com/specs", called_url)
+        self.assertIn("query=my%20org%2Fapi", called_url)
+        self.assertIn("page=1", called_url)
+        mock_response.raise_for_status.assert_called_once()
+
     def test_get_urls_paginates_and_filters_empty_entries(self):
         first_page = {
             "totalCount": 150,
@@ -188,17 +208,76 @@ class TestCoreFunctions(unittest.TestCase):
         }
 
         mock_session = MagicMock()
-        mock_session.get.return_value.json.return_value = first_page
+        mock_session.__enter__.return_value = mock_session
 
         with patch.object(self.module.requests, "Session", return_value=mock_session):
-            with patch.object(self.module, "make_request", return_value=second_page) as mock_make_request:
+            with patch.object(
+                self.module,
+                "make_request",
+                side_effect=[first_page, second_page],
+            ) as mock_make_request:
                 urls = self.module.get_urls("example.com")
 
         self.assertEqual(
             urls,
             ["https://example.com/1.json", "https://example.com/2.json"],
         )
-        mock_make_request.assert_called_once()
+        self.assertEqual(
+            [c.args[2] for c in mock_make_request.call_args_list],
+            [0, 1],
+        )
+
+    def test_get_urls_caps_at_swaggerhub_max_results_and_exact_page_boundary(self):
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+
+        with patch.object(self.module.requests, "Session", return_value=mock_session):
+            with patch.object(
+                self.module,
+                "make_request",
+                return_value={"totalCount": 100, "apis": []},
+            ) as mock_make_request:
+                self.module.get_urls("exact-hundred")
+        self.assertEqual(mock_make_request.call_count, 1)
+
+        with patch.object(self.module.requests, "Session", return_value=mock_session):
+            with patch.object(
+                self.module,
+                "make_request",
+                return_value={"totalCount": 75000, "apis": []},
+            ) as mock_make_request:
+                self.module.get_urls("huge-query")
+        requested_pages = [c.args[2] for c in mock_make_request.call_args_list]
+        self.assertEqual(requested_pages[0], 0)
+        self.assertEqual(max(requested_pages), 99)
+        self.assertEqual(len(requested_pages), 100)
+
+    def test_get_urls_handles_initial_and_page_errors_gracefully(self):
+        mock_session = MagicMock()
+        mock_session.__enter__.return_value = mock_session
+
+        with patch.object(self.module.requests, "Session", return_value=mock_session):
+            with patch.object(
+                self.module,
+                "make_request",
+                side_effect=self.module.requests.HTTPError("404 Not Found"),
+            ):
+                self.assertEqual(self.module.get_urls("broken"), [])
+
+        first_page = {
+            "totalCount": 150,
+            "apis": [{"properties": [{"url": "https://example.com/1.json"}]}],
+        }
+        with patch.object(self.module.requests, "Session", return_value=mock_session):
+            with patch.object(
+                self.module,
+                "make_request",
+                side_effect=[first_page, self.module.requests.HTTPError("429 Too Many Requests")],
+            ):
+                self.assertEqual(
+                    self.module.get_urls("partial"),
+                    ["https://example.com/1.json"],
+                )
 
 
 if __name__ == "__main__":
